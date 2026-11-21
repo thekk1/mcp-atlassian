@@ -3747,3 +3747,119 @@ async def list_all(
         },
         ensure_ascii=False,
     )
+
+
+_ACTIVITY_MAX_DAYS = 400
+_ACTIVITY_LIMIT = 500
+_ACTIVITY_WORKERS = 2
+
+
+def _activity_period(date_from: str, date_to: str | None) -> tuple[str, str, str]:
+    """date_from and date_to (both included, YYYY-MM-DD) and the day after date_to for JQL."""
+    import datetime as _dt
+
+    try:
+        start = _dt.date.fromisoformat(date_from.strip())
+        end = _dt.date.fromisoformat(date_to.strip()) if date_to and date_to.strip() else start
+    except ValueError as exc:
+        raise ValueError(f"dates must be YYYY-MM-DD: {exc}") from exc
+    if end < start:
+        raise ValueError("date_to lies before date_from")
+    if (end - start).days + 1 > _ACTIVITY_MAX_DAYS:
+        raise ValueError(f"the period may span at most {_ACTIVITY_MAX_DAYS} days")
+    return start.isoformat(), end.isoformat(), (end + _dt.timedelta(days=1)).isoformat()
+
+
+def _activity_account(jira: Any, user: str) -> dict[str, str | None]:
+    """The account as JQL names it: on Cloud its accountId; on Server/DC its email, otherwise its user name.
+    updatedBy() and commentedBy() take no function, so currentUser() cannot stand for it."""
+    if user.strip().casefold() in ("me", "myself", "currentuser()"):
+        data = jira.jira.myself() or {}
+    else:
+        api_kwargs = jira._determine_user_api_params(user)
+        data = jira.jira.user(**api_kwargs) or {}
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"User {user!r} not found")
+    if jira.config.is_cloud:
+        ident = data.get("accountId")
+    else:
+        ident = data.get("emailAddress") or data.get("name") or data.get("key")
+    if not ident:
+        raise ValueError(f"No account id, email or user name for {user!r}")
+    return {"jql_user": ident, "display_name": data.get("displayName")}
+
+
+def _activity_queries(who: str, start: str, end_excl: str) -> dict[str, str]:
+    q = json.dumps(who)
+    return {
+        "updated": f'issue in updatedBy({q}, "{start}", "{end_excl}") ORDER BY key ASC',
+        "commented": f'issue in commentedBy({q}, "{start}", "{end_excl}") ORDER BY key ASC',
+        "created": f'creator = {q} AND created >= "{start}" AND created < "{end_excl}" ORDER BY key ASC',
+        "worklog": f'worklogAuthor = {q} AND worklogDate >= "{start}" AND worklogDate < "{end_excl}" ORDER BY key ASC',
+    }
+
+
+@jira_mcp.tool(tags={"jira", "read"})
+async def user_activity(
+    ctx: Context,
+    date_from: Annotated[str, Field(description="First day of the period, YYYY-MM-DD.")],
+    date_to: Annotated[
+        str | None,
+        Field(description="(Optional) Last day of the period, included, YYYY-MM-DD; default date_from.", default=None),
+    ] = None,
+    user: Annotated[
+        str,
+        Field(
+            description="'me' (default) for the signed-in account, or an email, user name or account ID.",
+            default="me",
+        ),
+    ] = "me",
+) -> str:
+    """What an account did in Jira in a period, in one call.
+
+    Runs the four queries of a period on the server: issues the account updated (updatedBy),
+    commented (commentedBy), created (creator with created) and logged work on (worklogAuthor
+    with worklogDate). Returns each kind with its count and issues (key, summary, status), and
+    the distinct issues with the kinds that apply. A kind whose query Jira rejects carries its
+    error; the others stay valid. Use this instead of several jira_list_all queries.
+    """
+    start, end, end_excl = _activity_period(date_from, date_to)
+    jira = await get_jira_fetcher(ctx)
+    account = await asyncio.to_thread(_activity_account, jira, user)
+    queries = _activity_queries(str(account["jql_user"]), start, end_excl)
+    limit = asyncio.Semaphore(_ACTIVITY_WORKERS)
+    field_ids = {"summary": "summary", "status": "status"}
+
+    async def run(kind: str, jql: str) -> tuple[str, dict[str, Any]]:
+        async with limit:
+            try:
+                issues = await asyncio.to_thread(
+                    _list_fetch_all, jira, jql, list(field_ids.values()), _ACTIVITY_LIMIT + 1
+                )
+            except Exception as exc:
+                text = getattr(getattr(exc, "response", None), "text", None) or str(exc)
+                return kind, {"jql": jql, "error": text[:500]}
+        more = len(issues) > _ACTIVITY_LIMIT
+        rows = [_list_compact(issue, field_ids) for issue in issues[:_ACTIVITY_LIMIT]]
+        return kind, {"jql": jql, "count": len(rows), "complete": not more, "issues": rows}
+
+    results = dict(await asyncio.gather(*(run(kind, jql) for kind, jql in queries.items())))
+    touched: dict[str, dict[str, Any]] = {}
+    for kind, res in results.items():
+        for row in res.get("issues", []):
+            entry = touched.setdefault(row["key"], {**row, "kinds": []})
+            entry["kinds"].append(kind)
+    return json.dumps(
+        {
+            "account": account["display_name"],
+            "jql_user": account["jql_user"],
+            "date_from": start,
+            "date_to": end,
+            "counts": {kind: res.get("count") for kind, res in results.items()},
+            "failed": [kind for kind, res in results.items() if "error" in res],
+            "issues_touched": len(touched),
+            "by_kind": results,
+            "issues": sorted(touched.values(), key=lambda row: str(row["key"])),
+        },
+        ensure_ascii=False,
+    )

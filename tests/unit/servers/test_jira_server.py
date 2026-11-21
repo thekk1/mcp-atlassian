@@ -2896,3 +2896,46 @@ def test_list_compact_returns_sprints_with_state():
     }
     assert _list_compact(issue, fields)["sprint"] == ["EPP - Sprint 17", "Bugs"]
     assert _list_sprint_fields(Fetcher(), {"summary": "summary"}) == frozenset()
+
+
+def test_user_activity_period_and_queries():
+    """jira_user_activity: date_to is included, so the queries end before the day after it."""
+    from mcp_atlassian.servers.jira import _activity_period, _activity_queries
+
+    assert _activity_period("2026-07-01", "2026-07-31") == ("2026-07-01", "2026-07-31", "2026-08-01")
+    assert _activity_period("2026-07-06", None) == ("2026-07-06", "2026-07-06", "2026-07-07")
+    for bad in (("2026-07-31", "2026-07-01"), ("07/01/2026", None), ("2025-01-01", "2026-12-31")):
+        with pytest.raises(ValueError):
+            _activity_period(*bad)
+    queries = _activity_queries("a@example.com", "2026-07-01", "2026-08-01")
+    assert queries["updated"] == 'issue in updatedBy("a@example.com", "2026-07-01", "2026-08-01") ORDER BY key ASC'
+    assert queries["worklog"].startswith('worklogAuthor = "a@example.com" AND worklogDate >= "2026-07-01"')
+
+
+@pytest.mark.anyio
+async def test_user_activity_runs_four_queries_in_one_call():
+    """jira_user_activity: one call, four queries, per-kind counts, distinct issues, a failed kind keeps its error."""
+    from mcp_atlassian.servers.jira import user_activity
+
+    fetcher = MagicMock()
+    fetcher.config.is_cloud = False
+    fetcher.jira.myself.return_value = {"displayName": "Account", "emailAddress": "a@example.com", "name": "acc"}
+    seen = []
+
+    def jql(query, fields, start, limit):
+        seen.append(query)
+        if "commentedBy" in query:
+            raise ValueError("function commentedBy not found")
+        rows = {"updatedBy": ["P-1", "P-2"], "creator": ["P-2"], "worklogAuthor": []}
+        key = next(k for k in rows if k in query)
+        return {"issues": [{"key": k, "fields": {"summary": k, "status": {"name": "Open"}}} for k in rows[key]]}
+
+    fetcher.jira.jql.side_effect = jql
+    with patch("mcp_atlassian.servers.jira.get_jira_fetcher", AsyncMock(return_value=fetcher)):
+        out = json.loads(await user_activity.fn(MagicMock(), date_from="2026-07-01", date_to="2026-07-31"))
+    assert len(seen) == 4 and all('"a@example.com"' in q and '"2026-08-01"' in q for q in seen)
+    assert out["counts"] == {"updated": 2, "commented": None, "created": 1, "worklog": 0}
+    assert out["failed"] == ["commented"]
+    assert "commentedBy" in out["by_kind"]["commented"]["error"]
+    assert out["issues_touched"] == 2
+    assert [(i["key"], i["kinds"]) for i in out["issues"]] == [("P-1", ["updated"]), ("P-2", ["updated", "created"])]
