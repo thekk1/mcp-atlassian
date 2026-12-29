@@ -13,6 +13,7 @@ from mcp_atlassian.servers.dependencies import get_confluence_fetcher
 from mcp_atlassian.utils.decorators import (
     check_write_access,
 )
+from mcp_atlassian.utils.term import term_words
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,10 @@ async def search(
     if query and not any(
         x in query for x in ["=", "~", ">", "<", " AND ", " OR ", "currentUser()"]
     ):
-        original_query = query
+        # A quoted term would end the CQL string early; space, "-" and "_"
+        # separate words alike, so the term is searched as one phrase.
+        words = " ".join(term_words(query))
+        original_query = f'\\"{words}\\"' if '"' in query else words
         try:
             query = f'siteSearch ~ "{original_query}"'
             logger.info(

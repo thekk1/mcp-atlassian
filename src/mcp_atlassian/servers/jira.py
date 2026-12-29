@@ -23,6 +23,7 @@ from mcp_atlassian.jira.upload_staging import get_upload_staging
 from mcp_atlassian.models.jira.common import JiraUser
 from mcp_atlassian.servers.dependencies import get_jira_fetcher
 from mcp_atlassian.utils.decorators import check_write_access
+from mcp_atlassian.utils.term import VERSION, passages, term_parts
 
 logger = logging.getLogger(__name__)
 
@@ -3863,3 +3864,91 @@ async def user_activity(
         },
         ensure_ascii=False,
     )
+
+
+_FIND_TEXT_MAX = 100
+
+
+@jira_mcp.tool(tags={"jira", "read"})
+async def find_text(
+    ctx: Context,
+    term: Annotated[
+        str,
+        Field(
+            description=(
+                "Term to find, whole and without quotes or operators, e.g. 'web app 1.2.2'. Case is "
+                "ignored, space, '-' and '_' are the same; a version may stand up to 500 characters "
+                "from the name."
+            )
+        ),
+    ],
+    jql: Annotated[
+        str | None,
+        Field(
+            description="(Optional) JQL that restricts where to look, e.g. 'project = ABC AND statusCategory != Done'.",
+            default=None,
+        ),
+    ] = None,
+) -> str:
+    """Find the issues that hold a term in summary, description or a comment, in one call.
+
+    Each hit names where the term stands, with the passage, the URL and the date of the last
+    change. not_confirmed lists issues Jira found whose own text does not show the term, for
+    example because it stands in an attachment or a custom field.
+    """
+    parts = term_parts(term)
+    if not parts:
+        raise ValueError("term holds no words")
+    jira = await get_jira_fetcher(ctx)
+    clauses = [
+        f'text ~ "{p}"' if VERSION.fullmatch(p) else f'text ~ "\\"{_jql_words(p)}\\""'
+        for p in parts
+    ]
+    query = " AND ".join(clauses)
+    if jql and jql.strip():
+        where = re.split(r"(?i)\border\s+by\b", jql)[0].strip()
+        if where:
+            query = f"({where}) AND {query}"
+    result = await asyncio.to_thread(
+        jira.search_issues,
+        jql=f"{query} ORDER BY updated DESC",
+        fields=["summary", "status", "updated", "description", "comment"],
+        limit=_FIND_TEXT_MAX,
+    )
+    base = jira.config.url.rstrip("/")
+    hits: list[dict[str, Any]] = []
+    rest: list[dict[str, Any]] = []
+    for issue in result.issues:
+        texts = [("summary", issue.summary), ("description", issue.description)]
+        texts += [
+            (f"comment {str(c.created or '')[:10]}".strip(), c.body)
+            for c in issue.comments or []
+        ]
+        found = [
+            {"in": place, "passage": p[0]}
+            for place, text in texts
+            if (p := passages(text or "", parts))
+        ]
+        entry: dict[str, Any] = {
+            "key": issue.key,
+            "url": f"{base}/browse/{issue.key}",
+            "summary": issue.summary,
+            "status": issue.status.name if issue.status else None,
+            "updated": issue.updated,
+        }
+        if found:
+            hits.append({**entry, "found_in": found[:3]})
+        else:
+            rest.append(entry)
+    out: dict[str, Any] = {"count": len(hits), "issues": hits, "not_confirmed": rest}
+    read = len(hits) + len(rest)
+    if read >= _FIND_TEXT_MAX:
+        out["more"] = (
+            f"Only the {read} most recently changed matches were read; narrow the search with jql."
+        )
+    return json.dumps(out, indent=2, ensure_ascii=False)
+
+
+def _jql_words(name: str) -> str:
+    """The name without the characters Jira's text search reserves."""
+    return " ".join(re.sub(r'[+&|!(){}\[\]^~*?\\\\:"\']', " ", name).split())
