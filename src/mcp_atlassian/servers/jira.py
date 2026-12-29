@@ -22,6 +22,7 @@ from mcp_atlassian.jira.constants import DEFAULT_READ_JIRA_FIELDS
 from mcp_atlassian.jira.upload_staging import get_upload_staging
 from mcp_atlassian.models.jira.common import JiraUser
 from mcp_atlassian.servers.dependencies import get_jira_fetcher
+from mcp_atlassian.utils.date import german_date
 from mcp_atlassian.utils.decorators import check_write_access
 from mcp_atlassian.utils.term import VERSION, passages, term_parts
 
@@ -395,7 +396,7 @@ async def search(
         expand=expand,
         projects_filter=projects_filter,
     )
-    result = search_result.to_simplified_dict()
+    result = _issue_list(search_result.to_simplified_dict())
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -469,7 +470,7 @@ async def get_project_issues(
         start=start_at,
         limit=limit,
     )
-    result = search_result.to_simplified_dict()
+    result = _issue_list(search_result.to_simplified_dict())
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -721,7 +722,7 @@ async def get_board_issues(
         limit=limit,
         expand=expand,
     )
-    result = search_result.to_simplified_dict()
+    result = _issue_list(search_result.to_simplified_dict())
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -814,7 +815,7 @@ async def get_sprint_issues(
         start=start_at,
         limit=limit,
     )
-    result = search_result.to_simplified_dict()
+    result = _issue_list(search_result.to_simplified_dict())
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -3482,14 +3483,28 @@ def _list_field_ids(jira: Any, names: list[str]) -> dict[str, str]:
 
 
 def _list_compact(issue: dict, fields: dict[str, str], sprint_fields: frozenset[str] = frozenset()) -> dict[str, Any]:
-    """Requested fields of an issue; a Sprint field becomes [{"name", "state"}] for every sprint."""
+    """Requested fields of an issue; a Sprint field becomes [{"name", "state"}] for every sprint,
+    a date DD.MM.YYYY."""
     raw = issue.get("fields") or {}
     out: dict[str, Any] = {"key": issue.get("key")}
     for name, field in fields.items():
         if name == "key":
             continue
-        out[name] = _markdown_sprints(raw, [field]) if field in sprint_fields else _list_value(raw.get(field))
+        if field in sprint_fields:
+            out[name] = _markdown_sprints(raw, [field])
+        else:
+            value = _list_value(raw.get(field))
+            out[name] = value if field in ("summary", "description") else german_date(value)
     return out
+
+
+def _issue_list(result: dict[str, Any]) -> dict[str, Any]:
+    """The simplified search result with the dates of its issues as DD.MM.YYYY."""
+    for issue in result.get("issues") or []:
+        for name in ("created", "updated", "duedate", "resolutiondate"):
+            if name in issue:
+                issue[name] = german_date(issue[name])
+    return result
 
 
 def _list_sprint_fields(jira: Any, field_ids: dict[str, str]) -> frozenset[str]:
@@ -3678,7 +3693,8 @@ async def list_all(
         Field(
             description=(
                 "Comma-separated fields to return for each issue. 'sprint' returns every sprint of the "
-                "issue as {name, state} (active, closed or future), closed sprints included."
+                "issue as {name, state} (active, closed or future), closed sprints included. Dates come "
+                "as DD.MM.YYYY; sort with ORDER BY."
             ),
             default="summary,status",
         ),
@@ -3893,7 +3909,7 @@ async def find_text(
     """Find the issues that hold a term in summary, description or a comment, in one call.
 
     Each hit names where the term stands, with the passage, the URL and the date of the last
-    change. not_confirmed lists issues Jira found whose own text does not show the term, for
+    change (DD.MM.YYYY). by_project counts the hits of each project. not_confirmed lists issues Jira found whose own text does not show the term, for
     example because it stands in an attachment or a custom field.
     """
     parts = term_parts(term)
@@ -3912,16 +3928,17 @@ async def find_text(
     result = await asyncio.to_thread(
         jira.search_issues,
         jql=f"{query} ORDER BY updated DESC",
-        fields=["summary", "status", "updated", "description", "comment"],
+        fields=["summary", "status", "updated", "description", "comment", "project"],
         limit=_FIND_TEXT_MAX,
     )
     base = jira.config.url.rstrip("/")
     hits: list[dict[str, Any]] = []
     rest: list[dict[str, Any]] = []
+    projects: dict[str, dict[str, Any]] = {}
     for issue in result.issues:
         texts = [("summary", issue.summary), ("description", issue.description)]
         texts += [
-            (f"comment {str(c.created or '')[:10]}".strip(), c.body)
+            (f"comment {german_date(c.created or '')}".strip(), c.body)
             for c in issue.comments or []
         ]
         found = [
@@ -3934,13 +3951,23 @@ async def find_text(
             "url": f"{base}/browse/{issue.key}",
             "summary": issue.summary,
             "status": issue.status.name if issue.status else None,
-            "updated": issue.updated,
+            "updated": german_date(issue.updated),
         }
         if found:
+            key = str(issue.key).rpartition("-")[0]
+            project = projects.setdefault(
+                key, {"key": key, "name": issue.project.name if issue.project else None, "hits": 0}
+            )
+            project["hits"] += 1
             hits.append({**entry, "found_in": found[:3]})
         else:
             rest.append(entry)
-    out: dict[str, Any] = {"count": len(hits), "issues": hits, "not_confirmed": rest}
+    out: dict[str, Any] = {
+        "count": len(hits),
+        "by_project": sorted(projects.values(), key=lambda p: (-p["hits"], p["key"])),
+        "issues": hits,
+        "not_confirmed": rest,
+    }
     read = len(hits) + len(rest)
     if read >= _FIND_TEXT_MAX:
         out["more"] = (

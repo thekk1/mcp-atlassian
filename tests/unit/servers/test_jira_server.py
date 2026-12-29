@@ -2939,3 +2939,59 @@ async def test_user_activity_runs_four_queries_in_one_call():
     assert "commentedBy" in out["by_kind"]["commented"]["error"]
     assert out["issues_touched"] == 2
     assert [(i["key"], i["kinds"]) for i in out["issues"]] == [("P-1", ["updated"]), ("P-2", ["updated", "created"])]
+
+
+def test_list_dates_are_german():
+    """Issue lists return dates as DD.MM.YYYY; a summary that is a date stays."""
+    from mcp_atlassian.servers.jira import _issue_list, _list_compact
+
+    fields = {"summary": "summary", "updated": "updated", "duedate": "duedate"}
+    raw = {"summary": "2026-12-01", "updated": "2026-12-29T16:46:00.000+0100", "duedate": "2027-01-15"}
+    assert _list_compact({"key": "P-1", "fields": raw}, fields) == {
+        "key": "P-1",
+        "summary": "2026-12-01",
+        "updated": "29.12.2026",
+        "duedate": "15.01.2027",
+    }
+    assert _issue_list({"total": 1, "issues": [{"key": "P-1", "created": "2026-12-29T16:46:00.000+0100"}]}) == {
+        "total": 1,
+        "issues": [{"key": "P-1", "created": "29.12.2026"}],
+    }
+
+
+@pytest.mark.anyio
+async def test_find_text_counts_hits_per_project():
+    """jira_find_text: confirmed hits are counted per project, unconfirmed ones are not."""
+    from mcp_atlassian.models.jira.issue import JiraIssue
+    from mcp_atlassian.servers.jira import find_text
+
+    def issue(key, name, summary):
+        return JiraIssue.from_api_response(
+            {
+                "key": key,
+                "fields": {
+                    "summary": summary,
+                    "updated": "2026-12-29T16:46:00.000+0100",
+                    "project": {"id": "1", "key": key.split("-")[0], "name": name},
+                },
+            }
+        )
+
+    fetcher = MagicMock()
+    fetcher.config.url = "https://jira.example.com/"
+    fetcher.search_issues.return_value.issues = [
+        issue("GEN-1", "General", "Planning rules"),
+        issue("EPP2-7", "EPP", "Easy Planning: export"),
+        issue("EPP2-8", "EPP", "Planning view"),
+        issue("OTH-3", "Other", "Something else"),
+    ]
+    with patch("mcp_atlassian.servers.jira.get_jira_fetcher", AsyncMock(return_value=fetcher)):
+        out = json.loads(await find_text.fn(MagicMock(), term="Planning", jql=None))
+    assert "project" in fetcher.search_issues.call_args.kwargs["fields"]
+    assert out["count"] == 3
+    assert out["by_project"] == [
+        {"key": "EPP2", "name": "EPP", "hits": 2},
+        {"key": "GEN", "name": "General", "hits": 1},
+    ]
+    assert [i["updated"] for i in out["issues"]] == ["29.12.2026"] * 3
+    assert [i["key"] for i in out["not_confirmed"]] == ["OTH-3"]

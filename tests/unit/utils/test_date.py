@@ -3,6 +3,7 @@
 import pytest
 
 from mcp_atlassian.utils import parse_date
+from mcp_atlassian.utils.date import german_date
 
 
 def test_parse_date_invalid_input():
@@ -37,3 +38,20 @@ def test_parse_date_rfc3339():
         str(parse_date("1937-01-01T12:00:27.87+00:20"))
         == "1937-01-01 12:00:27.870000+00:20"
     )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026-12-29T23:46:17.123+0100", "29.12.2026"),
+        ("2026-12-29 23:46:17", "29.12.2026"),
+        ("2026-12-29", "29.12.2026"),
+        ("2026-12-29 release", "2026-12-29 release"),
+        ("", ""),
+        (None, None),
+        (3, 3),
+    ],
+)
+def test_german_date(value, expected):
+    """ISO dates become DD.MM.YYYY, anything else stays."""
+    assert german_date(value) == expected
